@@ -89,83 +89,161 @@ devcontainer (エージェント)                git-push-gate コンテナ     
 
 ## 使い方
 
-### 1. 鍵とホスト鍵を用意する
+使い始めるまでの流れです。
 
-**ワークスペース（devcontainer にマウントされるディレクトリ）の外**に設定ディレクトリを作ります。ゲートを単独で起動する（下記「[利用側のリポジトリを変更せずに使う](#利用側のリポジトリを変更せずに使うcompose-を使わない-devcontainer)」）なら、このリポジトリを clone したディレクトリの `config/` を設定ディレクトリにします（`gate_dir=~/git-push-gate/REPO/config` など）。
+1. ゲートの置き方を選ぶ（単独で起動するか、devcontainer の compose に入れるか）
+2. 設定ディレクトリを作る
+3. GitHub への接続方法（SSH 鍵か PAT）を選び、認証情報を置く
+4. ゲートを起動する
+5. devcontainer の push 先を、ゲートに向ける
+
+Docker と Compose v2（`docker compose`）が要ります。古い `docker-compose`（v1）は、このリポジトリの compose のファイル（設定ディレクトリのマウントの `create_host_path`）を読めません。
+
+### 1. ゲートの置き方を選ぶ
+
+|  | A. 単独で起動する | B. devcontainer の compose に入れる |
+|---|---|---|
+| 向いている場合 | devcontainer.json が `image` や Dockerfile の方式（compose を使わない）。利用側のリポジトリを変えたくない | devcontainer が compose の方式で、その compose のファイルを変えてよい |
+| 起動のしかた | このリポジトリを clone し、トップの [compose.yaml](compose.yaml) で `docker compose up` | devcontainer の compose にゲートのサービスを足す（[examples/compose.yaml](examples/compose.yaml)）。devcontainer と一緒に起動する |
+| 設定ディレクトリ | clone したディレクトリの `config/` | ワークスペースの外（例: `~/.config/git-push-gate/REPO`） |
+| devcontainer から見たゲート（手順 5 で使う） | Docker Desktop（Mac / Windows。WSL2 バックエンドを含む）なら `host.docker.internal`、それ以外（Linux・WSL に直接入れた Docker Engine）なら docker0 の IP（多くは `172.17.0.1`）。ポートは `2222` | `git-push-gate`。ポートは `22` |
+| ホストでゲートを操作するコマンド | clone したディレクトリで `docker compose exec git-push-gate …`、`docker compose restart git-push-gate` | コンテナ名を指定して `docker exec -it <コンテナ名> …`、`docker restart <コンテナ名>` |
+| ゲートの状態とログ | `docker compose ps`、`docker compose logs git-push-gate` | `docker ps -a --filter label=com.docker.compose.service=git-push-gate`、`docker logs <コンテナ名>` |
+
+- A で devcontainer とつなぐのにポートをホストに公開するのは、devcontainer が既定の bridge ネットワークで動くのでコンテナ名では届かず、Feature では `--network` を指定できないためです。
+- compose 方式の devcontainer でも、devcontainer.json の `dockerComposeFile` に書かれたファイルしか読まれません（`docker-compose.override.yml` や `COMPOSE_FILE` は使われない）。B でゲートを足すには、compose のファイルか devcontainer.json の変更が要ります。変えたくなければ A にします。
+- B では、VS Code が compose のプロジェクト名を変えるので、`docker compose exec` ではなく、コンテナ名を指定します。コンテナ名は `docker ps -a --filter label=com.docker.compose.service=git-push-gate --format '{{.Names}}'` で分かります（`-a` を付けると、止まっているゲートも出る）。エージェントが書き換えられる compose のファイルを、ホストで読ませずに済みます。
+- 以下のコマンドは A の形で書きます。B では、上の表のとおりに読み替えてください。
+
+### 2. 設定ディレクトリを作る
+
+設定ディレクトリは、**ワークスペース（devcontainer にマウントされるディレクトリ）の外**に作ります。ゲートを起動する前に作ってください（ないと、compose が「bind source path does not exist」で止まります）。
+
+A（単独で起動する）:
+
+```sh
+git clone https://github.com/tksugimoto/git-push-gate.git ~/git-push-gate/REPO   # ワークスペースの外
+cd ~/git-push-gate/REPO
+git log -1          # ビルドするコミットを確かめる（中身を読んでおく）
+mkdir config        # .gitignore と .dockerignore に入っているので、コミットされず、イメージにも入らない
+gate_dir=$PWD/config
+```
+
+- GitHub に書き込める認証情報を持つ部品なので、clone はエージェントが書き換えられる場所に置かないでください（次のビルドで中身を差し替えられます）。対象のリポジトリごとに 1 つ clone します。
+
+B（devcontainer の compose に入れる）:
 
 ```sh
 gate_dir=~/.config/git-push-gate/REPO
-mkdir -p "$gate_dir" && cd "$gate_dir"   # macOS の mkdir には --parents がない
-
-# GitHub 用の鍵（この用途専用に作る。パスフレーズは付けても付けなくてもよい）
-ssh-keygen -t ed25519 -C git-push-gate -f github_key
-# → github_key.pub を GitHub に登録（下記「GitHub 用の鍵の選び方」を参照）
-
-# GitHub のホスト鍵。表示されたフィンガープリントを GitHub のドキュメントと照合すること
-ssh-keyscan -t ed25519 github.com > known_hosts
-ssh-keygen -lf known_hosts
-
-# devcontainer 側の公開鍵を書くファイル。最初は空でよい（下記 3. の setup.sh が表示する公開鍵を足す）
-touch client_keys.pub
+mkdir -p "$gate_dir"   # macOS の mkdir には --parents がない
 ```
 
-#### パスフレーズ
-
-パスフレーズ付きの鍵の場合は `github_key.pub` も同じディレクトリに置いてください。起動後は鍵がロックされた状態になり、エージェントからの push は「ロックされています」というエラーで止まります。ホストで一度だけ次を実行すると、コンテナを止めるまで有効になります。
+どちらも、devcontainer 側の公開鍵を書くファイルを、空で作っておきます（手順 5 で、setup.sh が表示する公開鍵を足す）。
 
 ```sh
-docker compose exec git-push-gate unlock
+touch "$gate_dir/client_keys.pub"
 ```
 
-環境変数 `UNLOCK_LIFETIME`（例: `8h`）を指定すると、その時間が経つと自動で再ロックされます。
-
-#### GitHub 用の鍵の選び方
+### 3. GitHub への接続方法を選び、認証情報を置く
 
 | 方法 | 書き込める範囲 | 手間 |
 |---|---|---|
 | Deploy key（書き込み可） | 対象リポジトリだけ | リポジトリの管理者権限が必要 |
 | マシンユーザーの SSH 鍵 | 招待されたリポジトリだけ | アカウントの作成と招待が必要 |
 | 自分のアカウントに専用の鍵を追加 | 自分が書き込めるすべてのリポジトリ | 鍵を登録するだけ |
-| fine-grained PAT（下記「[PAT を使う](#pat-を使うhttps)」） | 選んだリポジトリだけ | 管理者権限は要らない。ただし、自分のリポジトリか、PAT を許可した organization のリポジトリに限る（他人の個人アカウントのリポジトリには、招待されていても使えない） |
+| fine-grained PAT | 選んだリポジトリだけ | 管理者権限は要らない。ただし、自分のリポジトリか、PAT を許可した organization のリポジトリに限る（他人の個人アカウントのリポジトリには、招待されていても使えない） |
 
-自分のアカウントの鍵でも、ホストにはもともと同じ範囲の認証情報（普段の push に使っているもの）があり、エージェントからは読めない場所に置くので、増えるリスクは「ホスト上の鍵ファイルが 1 つ増える」ことです。既存の鍵は使い回さず、漏れたときにそれだけ取り消せる専用の鍵にしてください。
+- SSH 鍵（上の 3 つ）なら 3-a、PAT なら 3-b の手順です。どちらか一方だけを置きます（`github_key` と `github_token` の両方があると起動しません）。
+- 自分のアカウントの鍵でも、ホストにはもともと同じ範囲の認証情報（普段の push に使っているもの）があり、エージェントからは読めない場所に置くので、増えるリスクは「ホスト上の鍵ファイルが 1 つ増える」ことです。既存の鍵は使い回さず、漏れたときにそれだけ取り消せる専用の鍵にしてください。
 
-#### PAT を使う（HTTPS）
+#### 3-a. SSH 鍵
 
-SSH 鍵の代わりに、fine-grained PAT で GitHub に接続することもできます。`github_key` と `known_hosts` の代わりに、トークンを 1 行だけ書いた `github_token` を設定ディレクトリに置き、`UPSTREAM` を `https://github.com/owner/repo.git` の形にします（`github_key` と `github_token` の両方があると起動しません）。
+```sh
+cd "$gate_dir"
 
-- PAT は、Repository access で対象のリポジトリだけを選び、Repository permissions は **Contents: Read and write** だけにする（Metadata: Read は自動で付く）。**Workflows は付けない**（ゲートはワークフローの変更を拒否するので要らない。付けると、漏れたときにワークフローを書き換えられる）
-- 期限を付けられる。切れたら新しいトークンに書き換えて、ゲートを再起動する
-- トークンはファイルから読んで git に渡し、URL やコマンドラインには書かないので、記録や `ps` には出ません。`UPSTREAM` にユーザー名やトークンを書くと起動しません
-- HTTPS のプロキシ（`HTTPS_PROXY`）には対応していません。push は sshd から呼ばれ、コンテナの環境変数を引き継がないため、起動時の fetch は通っても push は失敗します
-- パスフレーズで守る仕組み（`unlock`）はありません。守りは、エージェントから読めない場所に置くことで、パスフレーズなしの SSH 鍵と同じです
-- Workflows の権限がない PAT では、GitHub は `.github/workflows` を書き換える push を拒否します（「refusing to allow a Personal Access Token to create or update workflow … without `workflow` scope」）。ゲートを通る push では、新しく持ち込むコミットのワークフローがすべて基準の保護ブランチと同じになるので、GitHub に拒否されることはないはずです（2026-11 に、ゲートがワークフローを消すことや途中のコミットでの変更を許していた版で、それらの push も GitHub に受け付けられることを確かめました。GitHub は、先端のワークフローの内容がすでに GitHub にあれば通すように見えます）
+# GitHub 用の鍵（この用途専用に作る。パスフレーズは付けても付けなくてもよい）
+ssh-keygen -t ed25519 -C git-push-gate -f github_key
+# → github_key.pub を GitHub に登録（上の表を参照）
+
+# GitHub のホスト鍵。表示されたフィンガープリントを GitHub のドキュメントと照合すること
+ssh-keyscan -t ed25519 github.com > known_hosts
+ssh-keygen -lf known_hosts
+```
+
+`UPSTREAM`（手順 4）は `git@github.com:owner/repo.git` の形にします。
+
+パスフレーズ付きの鍵の場合は、`github_key.pub` も同じディレクトリに置いたままにしてください。起動後は鍵がロックされた状態になり、エージェントからの push は「ロックされています」というエラーで止まります。手順 4 でゲートを起動した後に、ホストで一度だけ次を実行すると、コンテナを止めるまで有効になります。
+
+```sh
+docker compose exec git-push-gate unlock
+```
+
+環境変数 `UNLOCK_LIFETIME`（例: `8h`）を指定すると、その時間が経つと自動で再ロックされます。コンテナを再起動すると（`docker compose restart` を含む）、鍵はロックされ直すので、もう一度 `unlock` が要ります。
+
+#### 3-b. PAT（HTTPS）
+
+PAT は、Repository access で対象のリポジトリだけを選び、Repository permissions は **Contents: Read and write** だけにします（Metadata: Read は自動で付く）。**Workflows は付けません**（ゲートはワークフローの変更を拒否するので要らない。付けると、漏れたときにワークフローを書き換えられる）。
 
 ```sh
 cd "$gate_dir"
 printf '%s\n' 'github_pat_…' > github_token   # エディタで書いてもよい。シェルの履歴に残さないなら、エディタで
 chmod 600 github_token
-touch client_keys.pub
 ```
 
-### 2. compose に追加する
+`UPSTREAM`（手順 4）は `https://github.com/owner/repo.git` の形にします。ユーザー名やトークンを書くと起動しません。
 
-[examples/compose.yaml](examples/compose.yaml) を参照してください（ゲートを単独で起動するなら、下記「利用側のリポジトリを変更せずに使う」）。
+- 期限を付けられる。切れたら新しいトークンに書き換えて、ゲートを再起動する
+- トークンはファイルから読んで git に渡し、URL やコマンドラインには書かないので、記録や `ps` には出ません
+- HTTPS のプロキシ（`HTTPS_PROXY`）には対応していません。push は sshd から呼ばれ、コンテナの環境変数を引き継がないため、起動時の fetch は通っても push は失敗します
+- パスフレーズで守る仕組み（`unlock`）はありません。守りは、エージェントから読めない場所に置くことで、パスフレーズなしの SSH 鍵と同じです
+- Workflows の権限がない PAT では、GitHub は `.github/workflows` を書き換える push を拒否します（「refusing to allow a Personal Access Token to create or update workflow … without `workflow` scope」）。ゲートを通る push では、新しく持ち込むコミットのワークフローがすべて基準の保護ブランチと同じになるので、GitHub に拒否されることはないはずです（2026-11 に、ゲートがワークフローを消すことや途中のコミットでの変更を許していた版で、それらの push も GitHub に受け付けられることを確かめました。GitHub は、先端のワークフローの内容がすでに GitHub にあれば通すように見えます）
+
+### 4. ゲートを起動する
+
+A（単独で起動する）: 設定は `.env` に書き、`compose.yaml` は書き換えません（`.env` も `.gitignore` と `.dockerignore` に入っています）。
+
+```sh
+cd ~/git-push-gate/REPO
+cp .env.example .env                           # エディタで UPSTREAM などを書く
+docker info --format '{{.OperatingSystem}}'    # Docker Desktop か、それ以外か
+#   Docker Desktop 以外のときだけ、.env の GATE_BIND に docker0 の IP（多くは 172.17.0.1）を書く
+docker compose up --detach
+docker compose logs git-push-gate              # 起動できたか、GitHub から fetch できない警告が出ていないか
+```
+
+| Docker | 公開先（`GATE_BIND`） |
+|---|---|
+| Docker Desktop（Mac / Windows。WSL2 バックエンドを含む） | `127.0.0.1`（既定） |
+| Linux・WSL に直接入れた Docker Engine | docker0 の IP（多くは `172.17.0.1`） |
+
+`0.0.0.0` には公開しないでください（LAN に公開されます）。Docker Desktop の経路は、Windows の Docker Desktop（WSL2 のバックエンド）で確認済みです（2026-11）。Mac は未確認です。
+
+B（devcontainer の compose に入れる）: [examples/compose.yaml](examples/compose.yaml) のように、devcontainer の compose にゲートのサービスを足します。devcontainer を起動（リビルド）すると、一緒に起動します。起動できたかは、`docker logs <コンテナ名>` で確かめます。
+
+環境変数は、A では `.env`、B では compose のファイルの `environment` に書きます。
 
 | 環境変数 | 説明 |
 |---|---|
-| `UPSTREAM` | 必須。例: `git@github.com:owner/repo.git`（PAT なら `https://github.com/owner/repo.git`） |
-| `PROTECTED_BRANCHES` | 保護するブランチ（空白区切り、完全一致。`release/*` のようなパターンは使えない）。すべて GitHub に存在し、デフォルトブランチを含むこと（そうでないと push を受け付けない）。**先頭のブランチが、ワークフローと複合アクションの基準になる**（下記「ワークフローと複合アクション」）。既定 `main develop` |
-| `UNLOCK_LIFETIME` | パスフレーズ付きの鍵を解除しておく時間（例: `8h`）。既定は無期限。コンテナを再起動すると（`docker compose restart` を含む）、鍵はロックされ直すので、もう一度 `unlock` が必要 |
+| `UPSTREAM` | 必須。SSH 鍵なら `git@github.com:owner/repo.git`、PAT なら `https://github.com/owner/repo.git` |
+| `PROTECTED_BRANCHES` | 保護するブランチ（空白区切り、完全一致。`release/*` のようなパターンは使えない）。すべて GitHub に存在し、デフォルトブランチを含むこと（そうでないと push を受け付けない）。**先頭のブランチが、ワークフローと複合アクションの基準になる**（上記「ワークフローと複合アクション」）。既定 `main develop` |
+| `UNLOCK_LIFETIME` | パスフレーズ付きの鍵を解除しておく時間（例: `8h`）。既定は無期限 |
 | `ALLOWED_BRANCH_PREFIXES` | 設定すると、この接頭辞（空白区切り。例: `agent/ claude/`）で始まるブランチしか作成・更新・削除させない。人間のブランチを強制 push・削除させない、`gh-pages` やワークフローの `branches:` に合う名前を作らせない、のに使う。既定は制限なし |
-| `MAX_PUSH_SIZE` | 1 回の push で受け付ける大きさの上限（`receive.maxInputSize`）。既定 `500m`。push 証明書（下記）はこの上限に入らないので、メモリを compose の `mem_limit` で限る（例を参照） |
+| `MAX_PUSH_SIZE` | 1 回の push で受け付ける大きさの上限（`receive.maxInputSize`）。既定 `500m`。push 証明書（上記）はこの上限に入らないので、メモリを compose の `mem_limit` で限る（例を参照） |
+
+マウント先（A では compose.yaml に書いてあります）:
 
 | マウント先 | 内容 |
 |---|---|
-| `/config` | `github_key`, `known_hosts`, `client_keys.pub`、パスフレーズ付きなら `github_key.pub`（PAT なら `github_key` と `known_hosts` の代わりに `github_token`）。読み取り専用で可。クライアント用の秘密鍵は置かない |
+| `/config` | 設定ディレクトリ（手順 2・3 で作ったもの）。SSH 鍵なら `github_key`・`known_hosts`・`client_keys.pub`（パスフレーズ付きなら `github_key.pub` も）、PAT なら `github_token`・`client_keys.pub`（`known_hosts` は要らない）。読み取り専用で可。クライアント用の秘密鍵は置かない |
 | `/srv/git` | 中継用の bare リポジトリと sshd のホスト鍵（ボリューム推奨） |
 
-### 3. devcontainer 側の push 先を設定する
+#### 起動しないとき
+
+- コンテナを作る前に止まることがあります（`UPSTREAM` がない、設定ディレクトリがない、など）。このときはコンテナがないので、ログはありません。A では `docker compose up` を実行した端末に、B では VS Code の Dev Containers のログ（devcontainer の起動に失敗したときに表示される）に、メッセージが出ます。B では、ゲートが起動できないと devcontainer ごと起動に失敗します。
+- コンテナが起動に失敗したときは、上の表の「ゲートの状態とログ」のコマンドで理由を見ます（A では `Restarting` と表示されて再起動を繰り返し、B では再起動の設定がないので `Exited` で止まる）。設定の問題は、まとめて表示されます。
+- `logs` コマンド（下記「ログを見る」）は、動いているコンテナの中で実行するものなので、起動に失敗しているときは使えません。
+
+### 5. devcontainer の push 先を、ゲートに向ける
 
 devcontainer の中で [client/setup.sh](client/setup.sh)（コメントを除いて 50 行足らず）を実行します。ホストで実行するスクリプトはありません。setup.sh は次のことをします。書き込むのは `~/.ssh` と `.git/config` だけで、利用側のリポジトリにコミットされるものはありません。
 
@@ -173,8 +251,6 @@ devcontainer の中で [client/setup.sh](client/setup.sh)（コメントを除�
 - ゲートのホスト鍵を `~/.ssh/git-push-gate_known_hosts` に書き、`~/.ssh/config` に `Host git-push-gate` を足す（SSH エージェントは使わない設定）
 - `git remote set-url --push origin ssh://git@git-push-gate/repo.git`（fetch は今までどおり GitHub から）
 - 作った公開鍵を表示する
-
-ホストでゲートを操作するコマンドは、ゲートを単独で起動したなら、その compose のディレクトリで `docker compose exec git-push-gate …` / `docker compose restart git-push-gate` と書けます。devcontainer の compose に入れたなら、VS Code がプロジェクト名を変えるので、コンテナ名を指定して `docker exec` / `docker restart` を使ってください（`docker ps --filter label=com.docker.compose.service=git-push-gate --format '{{.Names}}'` で分かります）。エージェントが書き換えられる compose のファイルを、ホストで読ませずに済みます。
 
 手順:
 
@@ -186,15 +262,17 @@ devcontainer の中で [client/setup.sh](client/setup.sh)（コメントを除�
    docker compose exec git-push-gate cat /srv/git/ssh_host_keys/ssh_host_ed25519_key.pub
    ```
 
-2. devcontainer の中で、ワークスペースのディレクトリで setup.sh を実行します。setup.sh は、このリポジトリから内容を貼り付けるなどして持ち込みます（ワークスペースに置くならコミットしない）。ゲートのアドレスとポートは、compose 方式なら `git-push-gate` と `22`、ゲートを別に起動したなら下の表のとおりです。
+2. devcontainer の中で、ワークスペースのディレクトリで setup.sh を実行します。setup.sh は、このリポジトリから内容を貼り付けるなどして持ち込みます（ワークスペースに置くならコミットしない）。ゲートのアドレスとポートは、上の「1. ゲートの置き方を選ぶ」の表の「devcontainer から見たゲート」です。
 
    ```sh
-   sh setup.sh git-push-gate 22 'ssh-ed25519 AAAA... git-push-gate'   # 1. で表示されたホスト鍵
+   sh setup.sh host.docker.internal 2222 'ssh-ed25519 AAAA... git-push-gate'   # A、Docker Desktop
+   sh setup.sh 172.17.0.1 2222 'ssh-ed25519 AAAA... git-push-gate'             # A、Linux の Docker Engine
+   sh setup.sh git-push-gate 22 'ssh-ed25519 AAAA... git-push-gate'            # B
    ```
 
    秘密の情報を使わないので、AI エージェントに頼んでもかまいません（その場合も、0. の「確かめ方」は先に人間が済ませてください）。例: 「client/setup.sh の内容で ~/setup.sh を作り、`sh ~/setup.sh git-push-gate 22 '<ホスト鍵>'` を実行して、表示された公開鍵を教えて」
 
-3. 表示された公開鍵を、ホストで、ゲートの `/config` にマウントしたディレクトリ（「1. 鍵とホスト鍵を用意する」で作った設定ディレクトリ。ゲートを単独で起動したなら、その `config/`）の `client_keys.pub` に足し、ゲートだけを再起動します（`docker compose restart git-push-gate`。パスフレーズ付きの鍵なら、この後もう一度 `unlock`）。
+3. 表示された公開鍵を、ホストで、設定ディレクトリ（上の「2. 設定ディレクトリを作る」）の `client_keys.pub` に足し、ゲートだけを再起動します（`docker compose restart git-push-gate`。パスフレーズ付きの鍵なら、この後もう一度 `unlock`）。
    - **シェルのコマンド（`echo '…' >> client_keys.pub` など）では貼らず、エディタで貼ってください。** エージェントが出した文字列に `'` や `$(…)` が紛れていると、ホストで実行されてしまいます。
    - 貼るのは `ssh-ed25519 AAAA… git-push-gate-client` の 1 行だけです。ゲートは、この形でない行があると起動を止め、起動時に登録した鍵のフィンガープリントをログ（`docker compose logs git-push-gate`）に出します。
 
@@ -211,48 +289,13 @@ devcontainer をリビルドすると `~/.ssh` が消えるので、0.・2.・3.
 
 `logs` は、直近の 20 行を表示し、端末で実行したときは、その後の記録を追い続けます（Ctrl-C で終わる）。`logs 100` のように、表示する直近の行数を指定できます。パイプでつないだとき（`logs 1000 | grep REJECTED` など）は、表示して終わります（端末がないと Ctrl-C がコンテナの中に届かず、追い続ける `tail` がコンテナに残るため）。記録の中の制御文字（エスケープシーケンスなど）は、表示する前に取り除きます。push の記録は、フックと `git-push-gate`（push 以外のコマンドの試み）が git ユーザーで書くもので、docker logs には出ません。
 
-devcontainer の compose にゲートを入れたときは、`docker compose exec` の代わりに、コンテナ名を指定して `docker exec -it <コンテナ名> logs` を使ってください（上記「3. devcontainer 側の push 先を設定する」）。`-it` がないと、追い続けません。
+B では、`docker exec -it <コンテナ名> logs` を使ってください。`-it` がないと、追い続けません。
 
-### 利用側のリポジトリを変更せずに使う（compose を使わない devcontainer）
+### 更新する
 
-devcontainer.json が `image` や Dockerfile の方式で compose を使っていない場合は、ゲートを別に起動し、ポートをホストに公開してつなぎます。利用側のリポジトリにコミットする変更は要りません。
+A では、`git fetch` して差分を読んでから `git merge --ff-only` し、`docker compose up --detach --build` します。B では、devcontainer の compose のファイルで固定したタグかコミットの SHA を変えて、リビルドします。どちらも、パスフレーズ付きの鍵なら、この後もう一度 `unlock` が要ります。
 
-devcontainer は既定の bridge ネットワークで動くのでコンテナ名では届かず、Feature では `--network` を指定できないためです。compose 方式でも、devcontainer.json の `dockerComposeFile` に書かれたファイルしか読まれない（`docker-compose.override.yml` や `COMPOSE_FILE` は使われない）ので、ゲートを足すには devcontainer.json の変更が要ります。
-
-1. ワークスペースの外に、このリポジトリを clone します（対象のリポジトリごとに 1 つ）。トップの [compose.yaml](compose.yaml) でゲートを単独で起動します。
-   - 設定は `.env` に書き、`compose.yaml` は書き換えません。
-   - `config/` に鍵など（「1. 鍵とホスト鍵を用意する」で作ったファイル）を置きます。
-   - `.env` と `config/` は `.gitignore` と `.dockerignore` に入っているので、コミットされず、イメージにも入りません。
-
-   ```sh
-   git clone https://github.com/tksugimoto/git-push-gate.git ~/git-push-gate/REPO   # ワークスペースの外
-   cd ~/git-push-gate/REPO
-   git log -1                                     # ビルドするコミットを確かめる（中身を読んでおく）
-   cp .env.example .env                           # エディタで UPSTREAM などを書く
-   docker info --format '{{.OperatingSystem}}'    # Docker Desktop か、それ以外か
-   #   Docker Desktop 以外のときだけ、.env の GATE_BIND に docker0 の IP（多くは 172.17.0.1）を書く
-   docker compose up --detach
-   docker compose logs git-push-gate              # GitHub から fetch できない警告が出ていないか
-   ```
-
-   - GitHub に書き込める鍵を持つ部品なので、clone はエージェントが書き換えられる場所に置かないでください（次のビルドで中身を差し替えられます）。
-   - 更新するときは、`git fetch` して差分を読んでから `git merge --ff-only` し、`docker compose up --detach --build` します。パスフレーズ付きの鍵なら、この後もう一度 `unlock` が要ります。
-
-   | Docker | 公開先（`GATE_BIND`） | devcontainer から見たゲート |
-   |---|---|---|
-   | Docker Desktop（Mac / Windows。WSL2 バックエンドを含む） | `127.0.0.1`（既定） | `host.docker.internal` |
-   | Linux・WSL に直接入れた Docker Engine | docker0 の IP（多くは `172.17.0.1`） | デフォルトゲートウェイ（docker0 の IP） |
-
-   `0.0.0.0` には公開しないでください（LAN に公開されます）。Docker Desktop の経路は、Windows の Docker Desktop（WSL2 のバックエンド）で確認済みです（2026-11）。Mac は未確認です。
-
-2. 上の「3. devcontainer 側の push 先を設定する」の手順で、devcontainer の中で setup.sh を実行します。ゲートのアドレスとポートは、表の「devcontainer から見たゲート」と、公開したポート（既定 `2222`）です。
-
-   ```sh
-   sh setup.sh host.docker.internal 2222 'ssh-ed25519 AAAA... git-push-gate'   # Docker Desktop
-   sh setup.sh 172.17.0.1 2222 'ssh-ed25519 AAAA... git-push-gate'             # Linux の Docker Engine
-   ```
-
-
+検査の規則が厳しくなる更新では、エージェントのブランチを消してください（下記「限界」）。
 
 ## devcontainer 側で必要な設定
 
