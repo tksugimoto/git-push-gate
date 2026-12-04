@@ -22,7 +22,13 @@ services:
       # 0.0.0.0 にはしないこと（LAN に公開される）。公開先は .env の GATE_BIND で変える
       - "${GATE_BIND:-127.0.0.1}:${GATE_PORT:-2222}:22"
     volumes:
-      - ./config:/config:ro
+      # config/ がなければ、作らずに止まる（短い形式だと、Docker が空の config/ を root の持ち物として作ってしまう）
+      - type: bind
+        source: ./config
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
       - data:/srv/git
 
 volumes:

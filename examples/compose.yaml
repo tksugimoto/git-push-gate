@@ -20,7 +20,12 @@ services:
     mem_limit: 2g
     volumes:
       # ワークスペースの外に置くこと（dev コンテナから読めない場所）
-      - ${HOME}/.config/git-push-gate/REPO:/config:ro
+      - type: bind
+        source: ${HOME}/.config/git-push-gate/REPO
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false   # ディレクトリがなければ、作らずに止まる（root の持ち物として作られないように）
       - git-push-gate-data:/srv/git
 
 volumes:
